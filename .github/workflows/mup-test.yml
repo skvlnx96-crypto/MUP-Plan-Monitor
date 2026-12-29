@@ -1,4 +1,4 @@
-name: MUP Plan - Test harmonogramu
+name: MUP Plan - Test harmonogramu V2
 
 on:
   workflow_dispatch:
@@ -7,7 +7,14 @@ permissions: {}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Test - ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
 
     steps:
@@ -18,15 +25,26 @@ jobs:
 
       - name: Instalacja bibliotek
         run: |
-          pip install requests beautifulsoup4 openpyxl defusedxml
+          python -m pip install --upgrade pip
+          python -m pip install requests beautifulsoup4 openpyxl defusedxml truststore tzdata
 
-      - name: Sprawdzanie strony uczelni
+      - name: Test polaczenia i pobieranie harmonogramu
         shell: python
+        env:
+          PYTHONUTF8: '1'
         run: |
+          import truststore
+          truststore.inject_into_ssl()
+
           import requests
           import openpyxl
+          import platform
           import hashlib
           import re
+          import ssl
+          import os
+          import sys
+
           from bs4 import BeautifulSoup
           from urllib.parse import urljoin, urlparse, parse_qs
           from io import BytesIO
@@ -38,125 +56,208 @@ jobs:
           czas = datetime.now(ZoneInfo("Europe/Warsaw"))
 
           print("=" * 60)
-          print("MUP PLAN - TEST AUTOMATYCZNY")
-          print(czas.strftime("%d.%m.%Y %H:%M:%S"))
+          print("MUP PLAN - TEST V2")
+          print("=" * 60)
+          print("System:", platform.system())
+          print("Python:", platform.python_version())
+          print("SSL:", ssl.OPENSSL_VERSION)
+          print("Data:", czas.strftime("%d.%m.%Y %H:%M:%S"))
           print("=" * 60)
 
-          print("ETAP 1 - POLACZENIE ZE STRONA")
+          etap = "Polaczenie ze strona uczelni"
 
-          session = requests.Session()
-          session.headers.update({
-              "User-Agent": "MUP-Plan/1.0 (schedule monitor)"
-          })
+          try:
+              session = requests.Session()
 
-          response = session.get(URL, timeout=30)
+              session.headers.update({
+                  "User-Agent": "MUP-Plan/1.0 (schedule monitor)",
+                  "Accept": "*/*",
+                  "Accept-Language": "pl-PL,pl;q=0.9"
+              })
 
-          print("Status HTTP:", response.status_code)
-          response.raise_for_status()
+              if platform.system() == "Linux":
+                  session.verify = "/etc/ssl/certs/ca-certificates.crt"
 
-          print("POLACZENIE OK")
+              print("ETAP 1 - POLACZENIE ZE STRONA")
 
-          print("ETAP 2 - SZUKANIE HARMONOGRAMU")
+              response = session.get(URL, timeout=40)
 
-          soup = BeautifulSoup(response.content, "html.parser")
-          znalezione = set()
+              print("Status HTTP:", response.status_code)
 
-          for link in soup.find_all("a", href=True):
-              opis = link.get_text(" ", strip=True)
-              adres = urljoin(response.url, link["href"])
+              response.raise_for_status()
 
-              if "harmonogram" in opis.lower():
-                  print("Znaleziono:", repr(opis))
+              print("POLACZENIE OK")
 
-              if "niestacjonarn" not in opis.lower():
-                  continue
+              etap = "Wyszukiwanie harmonogramu"
 
-              if "harmonogram" not in opis.lower():
-                  continue
+              print("=" * 60)
+              print("ETAP 2 - ANALIZA STRONY")
 
-              if re.search(r"sesj|egzamin|poprawk|archiw",
-                           opis.lower()):
-                  continue
-
-              parsed = urlparse(adres)
-
-              if parsed.hostname == "view.officeapps.live.com":
-                  adres = parse_qs(parsed.query).get("src", [""])[0]
-
-              parsed = urlparse(adres)
-
-              if parsed.hostname not in (
-                  "uczelniaoswiecim.edu.pl",
-                  "www.uczelniaoswiecim.edu.pl"
-              ):
-                  continue
-
-              if parsed.scheme != "https":
-                  continue
-
-              if parsed.path.lower().endswith(".xlsx"):
-                  znalezione.add(adres)
-
-          if len(znalezione) != 1:
-              raise Exception(
-                  f"Liczba pasujacych plikow: {len(znalezione)}"
+              soup = BeautifulSoup(
+                  response.content,
+                  "html.parser"
               )
 
-          excel_url = znalezione.pop()
+              znalezione = set()
 
-          print("ZNALEZIONO HARMONOGRAM")
-          print(repr(excel_url))
+              for link in soup.find_all("a", href=True):
 
-          print("ETAP 3 - POBIERANIE EXCELA")
+                  opis = link.get_text(" ", strip=True)
+                  adres = urljoin(response.url, link["href"])
 
-          plik = session.get(excel_url, timeout=30)
-          print("Status HTTP:", plik.status_code)
-          plik.raise_for_status()
+                  if "harmonogram" in opis.lower():
+                      print("Znaleziono:", repr(opis))
 
-          print("Rozmiar:", len(plik.content), "bajtow")
+                  if "niestacjonarn" not in opis.lower():
+                      continue
 
-          suma = hashlib.sha256(plik.content).hexdigest()
-          print("Identyfikator pliku:", suma)
+                  if "harmonogram" not in opis.lower():
+                      continue
 
-          print("ETAP 4 - ODCZYT EXCELA")
+                  if re.search(
+                      r"sesj|egzamin|poprawk|archiw",
+                      opis.lower()
+                  ):
+                      continue
 
-          wb = openpyxl.load_workbook(
-              BytesIO(plik.content),
-              data_only=True,
-              read_only=True
-          )
+                  parsed = urlparse(adres)
 
-          print("Arkusze:", repr(wb.sheetnames))
+                  if parsed.hostname == "view.officeapps.live.com":
+                      adres = parse_qs(
+                          parsed.query
+                      ).get("src", [""])[0]
 
-          znaleziono_zip = False
+                  parsed = urlparse(adres)
 
-          for ws in wb.worksheets:
-              print("Arkusz:", repr(ws.title))
-              print("Liczba wierszy:", ws.max_row)
-              print("Liczba kolumn:", ws.max_column)
+                  if parsed.hostname not in (
+                      "uczelniaoswiecim.edu.pl",
+                      "www.uczelniaoswiecim.edu.pl"
+                  ):
+                      continue
 
-              for row in ws.iter_rows(
-                  min_row=1,
-                  max_row=100,
-                  max_col=100,
-                  values_only=True
-              ):
-                  wartosci = {
-                      " ".join(str(c).upper().split())
-                      for c in row if c is not None
-                  }
+                  if parsed.scheme != "https":
+                      continue
 
-                  if {"ZIP I", "ZIP II", "ZIP III",
-                      "ZIP IV"}.issubset(wartosci):
-                      print("ZNALEZIONO ZIP I-IV")
-                      znaleziono_zip = True
-                      break
+                  if parsed.path.lower().endswith(".xlsx"):
+                      znalezione.add(adres)
 
-          wb.close()
+              print("Liczba pasujacych plikow:", len(znalezione))
 
-          if not znaleziono_zip:
-              raise Exception("Nie znaleziono naglowkow ZIP I-IV")
+              if len(znalezione) != 1:
+                  raise Exception(
+                      "Nie znaleziono jednoznacznego harmonogramu"
+                  )
 
-          print("=" * 60)
-          print("SUKCES - HARMONOGRAM POBRANY I ODCZYTANY")
-          print("=" * 60)
+              excel_url = znalezione.pop()
+
+              print("ZNALEZIONO HARMONOGRAM")
+              print(repr(excel_url))
+
+              etap = "Pobieranie pliku Excel"
+
+              print("=" * 60)
+              print("ETAP 3 - POBIERANIE EXCELA")
+
+              plik = session.get(excel_url, timeout=40)
+
+              print("Status HTTP:", plik.status_code)
+
+              plik.raise_for_status()
+
+              print("Rozmiar pliku:", len(plik.content), "bajtow")
+
+              suma = hashlib.sha256(
+                  plik.content
+              ).hexdigest()
+
+              print("Identyfikator pliku:", suma)
+
+              etap = "Odczyt pliku Excel"
+
+              print("=" * 60)
+              print("ETAP 4 - ANALIZA EXCELA")
+
+              wb = openpyxl.load_workbook(
+                  BytesIO(plik.content),
+                  data_only=True,
+                  read_only=True
+              )
+
+              print("Arkusze:", repr(wb.sheetnames))
+
+              znaleziono_zip = False
+
+              for ws in wb.worksheets:
+
+                  print("-" * 40)
+                  print("Arkusz:", repr(ws.title))
+                  print("Wiersze:", ws.max_row)
+                  print("Kolumny:", ws.max_column)
+
+                  for row in ws.iter_rows(
+                      min_row=1,
+                      max_row=100,
+                      max_col=100,
+                      values_only=True
+                  ):
+
+                      wartosci = {
+                          " ".join(str(c).upper().split())
+                          for c in row if c is not None
+                      }
+
+                      if {
+                          "ZIP I",
+                          "ZIP II",
+                          "ZIP III",
+                          "ZIP IV"
+                      }.issubset(wartosci):
+
+                          print("ZNALEZIONO ZIP I-IV")
+                          znaleziono_zip = True
+                          break
+
+              wb.close()
+
+              if not znaleziono_zip:
+                  raise Exception(
+                      "Nie odnaleziono naglowkow ZIP I-IV"
+                  )
+
+              print("=" * 60)
+              print("SUKCES!")
+              print("HARMONOGRAM POBRANY I ODCZYTANY")
+              print("=" * 60)
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a",
+                  encoding="utf-8"
+              ) as f:
+                  f.write("## MUP Plan - SUKCES\n")
+                  f.write(f"- System: {platform.system()}\n")
+                  f.write("- Polaczenie ze strona: OK\n")
+                  f.write("- Pobieranie Excel: OK\n")
+                  f.write("- Odczyt ZIP I-IV: OK\n")
+
+          except Exception as e:
+
+              print("=" * 60)
+              print("WYSTAPIL BLAD")
+              print("System:", platform.system())
+              print("Etap:", etap)
+              print("Typ bledu:", type(e).__name__)
+              print("Szczegoly:", repr(str(e)))
+              print("=" * 60)
+
+              with open(
+                  os.environ["GITHUB_STEP_SUMMARY"],
+                  "a",
+                  encoding="utf-8"
+              ) as f:
+                  f.write("## MUP Plan - BLAD\n")
+                  f.write(f"- System: {platform.system()}\n")
+                  f.write(f"- Etap: {etap}\n")
+                  f.write(f"- Blad: {type(e).__name__}\n")
+
+              sys.exit(1)
