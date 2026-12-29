@@ -1,0 +1,162 @@
+name: MUP Plan - Test harmonogramu
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Konfiguracja Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalacja bibliotek
+        run: |
+          pip install requests beautifulsoup4 openpyxl defusedxml
+
+      - name: Sprawdzanie strony uczelni
+        shell: python
+        run: |
+          import requests
+          import openpyxl
+          import hashlib
+          import re
+          from bs4 import BeautifulSoup
+          from urllib.parse import urljoin, urlparse, parse_qs
+          from io import BytesIO
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          URL = "https://uczelniaoswiecim.edu.pl/instytuty/new-instytut-nauk-inzynieryjno-technicznych/harmonogramy/"
+
+          czas = datetime.now(ZoneInfo("Europe/Warsaw"))
+
+          print("=" * 60)
+          print("MUP PLAN - TEST AUTOMATYCZNY")
+          print(czas.strftime("%d.%m.%Y %H:%M:%S"))
+          print("=" * 60)
+
+          print("ETAP 1 - POLACZENIE ZE STRONA")
+
+          session = requests.Session()
+          session.headers.update({
+              "User-Agent": "MUP-Plan/1.0 (schedule monitor)"
+          })
+
+          response = session.get(URL, timeout=30)
+
+          print("Status HTTP:", response.status_code)
+          response.raise_for_status()
+
+          print("POLACZENIE OK")
+
+          print("ETAP 2 - SZUKANIE HARMONOGRAMU")
+
+          soup = BeautifulSoup(response.content, "html.parser")
+          znalezione = set()
+
+          for link in soup.find_all("a", href=True):
+              opis = link.get_text(" ", strip=True)
+              adres = urljoin(response.url, link["href"])
+
+              if "harmonogram" in opis.lower():
+                  print("Znaleziono:", repr(opis))
+
+              if "niestacjonarn" not in opis.lower():
+                  continue
+
+              if "harmonogram" not in opis.lower():
+                  continue
+
+              if re.search(r"sesj|egzamin|poprawk|archiw",
+                           opis.lower()):
+                  continue
+
+              parsed = urlparse(adres)
+
+              if parsed.hostname == "view.officeapps.live.com":
+                  adres = parse_qs(parsed.query).get("src", [""])[0]
+
+              parsed = urlparse(adres)
+
+              if parsed.hostname not in (
+                  "uczelniaoswiecim.edu.pl",
+                  "www.uczelniaoswiecim.edu.pl"
+              ):
+                  continue
+
+              if parsed.scheme != "https":
+                  continue
+
+              if parsed.path.lower().endswith(".xlsx"):
+                  znalezione.add(adres)
+
+          if len(znalezione) != 1:
+              raise Exception(
+                  f"Liczba pasujacych plikow: {len(znalezione)}"
+              )
+
+          excel_url = znalezione.pop()
+
+          print("ZNALEZIONO HARMONOGRAM")
+          print(repr(excel_url))
+
+          print("ETAP 3 - POBIERANIE EXCELA")
+
+          plik = session.get(excel_url, timeout=30)
+          print("Status HTTP:", plik.status_code)
+          plik.raise_for_status()
+
+          print("Rozmiar:", len(plik.content), "bajtow")
+
+          suma = hashlib.sha256(plik.content).hexdigest()
+          print("Identyfikator pliku:", suma)
+
+          print("ETAP 4 - ODCZYT EXCELA")
+
+          wb = openpyxl.load_workbook(
+              BytesIO(plik.content),
+              data_only=True,
+              read_only=True
+          )
+
+          print("Arkusze:", repr(wb.sheetnames))
+
+          znaleziono_zip = False
+
+          for ws in wb.worksheets:
+              print("Arkusz:", repr(ws.title))
+              print("Liczba wierszy:", ws.max_row)
+              print("Liczba kolumn:", ws.max_column)
+
+              for row in ws.iter_rows(
+                  min_row=1,
+                  max_row=100,
+                  max_col=100,
+                  values_only=True
+              ):
+                  wartosci = {
+                      " ".join(str(c).upper().split())
+                      for c in row if c is not None
+                  }
+
+                  if {"ZIP I", "ZIP II", "ZIP III",
+                      "ZIP IV"}.issubset(wartosci):
+                      print("ZNALEZIONO ZIP I-IV")
+                      znaleziono_zip = True
+                      break
+
+          wb.close()
+
+          if not znaleziono_zip:
+              raise Exception("Nie znaleziono naglowkow ZIP I-IV")
+
+          print("=" * 60)
+          print("SUKCES - HARMONOGRAM POBRANY I ODCZYTANY")
+          print("=" * 60)
