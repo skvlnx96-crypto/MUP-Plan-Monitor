@@ -1,263 +1,185 @@
-name: MUP Plan - Test harmonogramu V2
-
+name: MUP Plan - porównanie V3
 on:
   workflow_dispatch:
-
 permissions: {}
-
 jobs:
-  test:
-    name: Test - ${{ matrix.os }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
-
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 6
     steps:
-      - name: Konfiguracja Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Instalacja bibliotek
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install requests beautifulsoup4 openpyxl defusedxml truststore tzdata
-
-      - name: Test polaczenia i pobieranie harmonogramu
+      - name: Biblioteki
+        run: python -m pip install requests beautifulsoup4 openpyxl==3.1.5 defusedxml truststore tzdata
+      - name: Porównanie
         shell: python
         env:
           PYTHONUTF8: '1'
         run: |
-          import truststore
-          truststore.inject_into_ssl()
-
-          import requests
-          import openpyxl
-          import platform
-          import hashlib
-          import re
-          import ssl
-          import os
-          import sys
-
-          from bs4 import BeautifulSoup
-          from urllib.parse import urljoin, urlparse, parse_qs
-          from io import BytesIO
-          from datetime import datetime
+          import re, json, sys, os, hashlib
+          from pathlib import Path
+          from datetime import date, datetime
           from zoneinfo import ZoneInfo
+          from io import BytesIO
+          from zipfile import ZipFile
+          from urllib.parse import urljoin, urlsplit, parse_qs
+          from openpyxl import load_workbook
 
-          URL = "https://uczelniaoswiecim.edu.pl/instytuty/new-instytut-nauk-inzynieryjno-technicznych/harmonogramy/"
+          SITE='https://uczelniaoswiecim.edu.pl'
+          PAGE=SITE+'/instytuty/new-instytut-nauk-inzynieryjno-technicznych/harmonogramy/'
+          BASE=SITE+'/wp-content/uploads/2022/10/Harmonogram-na-studia-niestacjonarne-aktualizacja-19.11.2026-3.xlsx'
+          SHA='30a7620e28f6517cfbf026000bbf931aaa7c85f5f0c33ed6257ab7464195fc29'
+          PROFILES=['I','II IJ','II IP','III IJ','III LiT','IV IJ','IV IP','mgr']
+          COLUMNS=[0,0,0,1,1,2,3,3,4,5,5,6,7,7,7]
+          MONTHS='stycznia lutego marca kwietnia maja czerwca lipca sierpnia września października listopada grudnia'.split()
+          def clean(s):
+              return ' '.join(str(s).split())
+          def clock(row):
+              return f'{(6+row//4)%24:02d}:{row%4*15:02d}'+(' (+1 dzień)' if row>=72 else '')
+          def parse(content):
+              with ZipFile(BytesIO(content)) as z:
+                  if sum(f.file_size for f in z.infolist())>60000000:
+                      raise ValueError('Za duży arkusz')
+              wb=load_workbook(BytesIO(content),data_only=True)
+              w=wb['zima 2026.2027']
+              if w.max_column>1600 or w.max_row>200:
+                  raise ValueError('Nieznany układ arkusza')
+              merged={(m.min_row,m.min_col):m for m in w.merged_cells.ranges}
+              days=[i for i in w[4] if i.value and i.value!='Data']
+              out=[]
+              for cell in days:
+                  start=cell.column
+                  day,month,year,_=clean(cell.value).split()
+                  d=date(int(year),MONTHS.index(month)+1,int(day)).isoformat()
+                  if [clean(w.cell(6,start+n).value) for n in range(0,15,3)]!=['ZIP I','ZIP II','ZIP III','ZIP IV','ZIP mgr']:
+                      raise ValueError('Zmiana układu ZIP')
+                  for n,label in [(3,'IJ'),(5,'IP'),(6,'IJ'),(8,'LiT'),(9,'IJ'),(11,'IP')]:
+                      if clean(w.cell(7,start+n).value) not in (label,'None'):
+                          raise ValueError('Nieznana specjalizacja')
+                  for col in range(start,start+15):
+                      for r in range(8,w.max_row+1):
+                          i=w.cell(r,col)
+                          if not i.value or (start==3 and r<40):continue
+                          m=merged.get((r,col))
+                          end=m.max_row if m else r
+                          last=m.max_col if m else col
+                          raw=clean(i.value)
+                          if not raw:continue
+                          if last>=start+15:
+                              if not raw.startswith('Studentów kierunków: ZIP I'):raise ValueError('Nieznany wspólny komunikat')
+                              profiles=[0];t='15:45';e='';mode='Spotkanie'
+                          else:
+                              profiles=sorted(set(COLUMNS[col-start:last-start+1]))
+                              t,e=clock(r),clock(end+1)
+                              color=i.font.color
+                              if color and not (color.type=='theme' and color.value==1) and color.value not in (1,'FFFF0000','FF000000','00FF0000','00000000'):
+                                  raise ValueError('Sprawdź kolor czcionki '+i.coordinate)
+                              mode='Online' if color and str(color.value).endswith('FF0000') else 'Na uczelni'
+                          out.append(dict(d=d,t=t,e=e,p=profiles,s=raw,m=mode,c=i.coordinate))
+              if len(days)<33 or len({x['d'] for x in out})<30 or len(out)<250:
+                  raise ValueError('Niepełny odczyt. Wstrzymano porównanie.')
+              return out
 
-          czas = datetime.now(ZoneInfo("Europe/Warsaw"))
+          def fields(x):
+              s=x['s']
+              room=re.search(r'\s+((?:CI|CP|CsH)\s+(?:\d+(?:[.,]\d+)?|&)|\d+(?:[.,]\d+)?\s+(?:CI|CP|CsH))$',s,re.I)
+              if room:s=s[:room.start()]
+              hours=re.search(r'\d+\s*(?:/\s*\d+|h\b)',s)
+              if hours:s=clean(s[:hours.start()]+' '+s[hours.end():])
+              teacher=re.search(r'\b(?:prof\.|dr\b|mgr\b|mge\b|inż\.)',s,re.I)
+              title=s[:teacher.start()].strip() if teacher else s
+              return {'Data':x['d'],'Godzina':x['t']+('–'+x['e'] if x['e'] else ''),
+                      'Przedmiot i rodzaj':title,'Prowadzący':s[teacher.start():] if teacher else '',
+                      'Sala':room[1] if room else '', 'Tryb':x['m'],'Godziny dydaktyczne':hours[0] if hours else ''}
+          def compare(old,new):
+              results=[]
+              for pid,name in enumerate(PROFILES):
+                  left,right=([fields(x) for x in seq if pid in x['p']] for seq in (old,new))
+                  for a in left[:]:
+                      if a in right:
+                          left.remove(a);right.remove(a)
+                  def pair(keys):
+                      def key(x):return tuple(x[k].casefold() for k in keys)
+                      for a in left[:]:
+                          candidates=[b for b in right if key(a)==key(b)]
+                          if len(candidates)!=1 or sum(key(x)==key(a) for x in left)!=1: continue
+                          b=candidates[0]
+                          left.remove(a);right.remove(b)
+                          results.append((name,a,b))
+                  pair(['Data','Godzina','Przedmiot i rodzaj'])
+                  pair(['Przedmiot i rodzaj','Prowadzący','Godziny dydaktyczne'])
+                  pair(['Data','Godzina'])
+                  results.extend((name,a,None) for a in left)
+                  results.extend((name,None,b) for b in right)
+              return results
 
-          print("=" * 60)
-          print("MUP PLAN - TEST V2")
-          print("=" * 60)
-          print("System:", platform.system())
-          print("Python:", platform.python_version())
-          print("SSL:", ssl.OPENSSL_VERSION)
-          print("Data:", czas.strftime("%d.%m.%Y %H:%M:%S"))
-          print("=" * 60)
+          def report(changes):
+              from html import escape
+              lines=[]
+              for name,a,b in changes:
+                  x=a or b
+                  if a and b:
+                      label=' · '.join(f"{k}: {a[k] or '—'} → {b[k] or '—'}" for k in a if a[k]!=b[k])
+                  else:
+                      label=('Dodano' if b else 'Usunięto z planu')+' · '+' · '.join(v for k,v in x.items() if v and k not in ('Data','Godzina','Przedmiot i rodzaj'))
+                  lines.append('ZIP '+name+' | '+x['Data']+' '+x['Godzina']+' | '+x['Przedmiot i rodzaj']+' | '+label)
+              return sorted(lines)
 
-          etap = "Polaczenie ze strona uczelni"
+          def fetch(url):
+              import requests
+              for _ in range(5):
+                  p=urlsplit(url)
+                  if p.scheme!='https' or p.hostname not in ['uczelniaoswiecim.edu.pl','www.uczelniaoswiecim.edu.pl'] or p.port not in (None,443):
+                      raise ValueError('Niepoprawna domena')
+                  r=requests.get(url,timeout=30,allow_redirects=False,headers={'User-Agent':'MUP-Plan/1.0 (schedule monitor)'})
+                  if r.is_redirect:
+                      url=urljoin(url,r.headers['Location']);continue
+                  r.raise_for_status()
+                  if r.status_code!=200 or len(r.content)>12000000:raise ValueError('Niepoprawna odpowiedź MUP')
+                  return r.content
+              raise ValueError('Zbyt wiele przekierowań')
+          def current():
+              from bs4 import BeautifulSoup
+              links=set()
+              for a in BeautifulSoup(fetch(PAGE),'html.parser').select('a[href]'):
+                  text=a.get_text(' ',strip=True).lower()
+                  if 'harmonogram' not in text or 'niestacjonarn' not in text or re.search('sesj|archiw|egzamin|poprawk',text):continue
+                  url=urljoin(PAGE,a['href'])
+                  if urlsplit(url).hostname=='view.officeapps.live.com':
+                      url=parse_qs(urlsplit(url).query).get('src',[''])[0]
+                  if urlsplit(url).path.lower().endswith('.xlsx'):links.add(url)
+              if len(links)!=1:raise ValueError('Nie można jednoznacznie ustalić pliku')
+              return fetch(links.pop())
 
-          try:
-              session = requests.Session()
-
-              session.headers.update({
-                  "User-Agent": "MUP-Plan/1.0 (schedule monitor)",
-                  "Accept": "*/*",
-                  "Accept-Language": "pl-PL,pl;q=0.9"
-              })
-
-              if platform.system() == "Linux":
-                  session.verify = "/etc/ssl/certs/ca-certificates.crt"
-
-              print("ETAP 1 - POLACZENIE ZE STRONA")
-
-              response = session.get(URL, timeout=40)
-
-              print("Status HTTP:", response.status_code)
-
-              response.raise_for_status()
-
-              print("POLACZENIE OK")
-
-              etap = "Wyszukiwanie harmonogramu"
-
-              print("=" * 60)
-              print("ETAP 2 - ANALIZA STRONY")
-
-              soup = BeautifulSoup(
-                  response.content,
-                  "html.parser"
-              )
-
-              znalezione = set()
-
-              for link in soup.find_all("a", href=True):
-
-                  opis = link.get_text(" ", strip=True)
-                  adres = urljoin(response.url, link["href"])
-
-                  if "harmonogram" in opis.lower():
-                      print("Znaleziono:", repr(opis))
-
-                  if "niestacjonarn" not in opis.lower():
-                      continue
-
-                  if "harmonogram" not in opis.lower():
-                      continue
-
-                  if re.search(
-                      r"sesj|egzamin|poprawk|archiw",
-                      opis.lower()
-                  ):
-                      continue
-
-                  parsed = urlparse(adres)
-
-                  if parsed.hostname == "view.officeapps.live.com":
-                      adres = parse_qs(
-                          parsed.query
-                      ).get("src", [""])[0]
-
-                  parsed = urlparse(adres)
-
-                  if parsed.hostname not in (
-                      "uczelniaoswiecim.edu.pl",
-                      "www.uczelniaoswiecim.edu.pl"
-                  ):
-                      continue
-
-                  if parsed.scheme != "https":
-                      continue
-
-                  if parsed.path.lower().endswith(".xlsx"):
-                      znalezione.add(adres)
-
-              print("Liczba pasujacych plikow:", len(znalezione))
-
-              if len(znalezione) != 1:
-                  raise Exception(
-                      "Nie znaleziono jednoznacznego harmonogramu"
-                  )
-
-              excel_url = znalezione.pop()
-
-              print("ZNALEZIONO HARMONOGRAM")
-              print(repr(excel_url))
-
-              etap = "Pobieranie pliku Excel"
-
-              print("=" * 60)
-              print("ETAP 3 - POBIERANIE EXCELA")
-
-              plik = session.get(excel_url, timeout=40)
-
-              print("Status HTTP:", plik.status_code)
-
-              plik.raise_for_status()
-
-              print("Rozmiar pliku:", len(plik.content), "bajtow")
-
-              suma = hashlib.sha256(
-                  plik.content
-              ).hexdigest()
-
-              print("Identyfikator pliku:", suma)
-
-              etap = "Odczyt pliku Excel"
-
-              print("=" * 60)
-              print("ETAP 4 - ANALIZA EXCELA")
-
-              wb = openpyxl.load_workbook(
-                  BytesIO(plik.content),
-                  data_only=True,
-                  read_only=True
-              )
-
-              print("Arkusze:", repr(wb.sheetnames))
-
-              znaleziono_zip = False
-
-              for ws in wb.worksheets:
-
-                  print("-" * 40)
-                  print("Arkusz:", repr(ws.title))
-                  print("Wiersze:", ws.max_row)
-                  print("Kolumny:", ws.max_column)
-
-                  for row in ws.iter_rows(
-                      min_row=1,
-                      max_row=100,
-                      max_col=100,
-                      values_only=True
-                  ):
-
-                      wartosci = {
-                          " ".join(str(c).upper().split())
-                          for c in row if c is not None
-                      }
-
-                      if {
-                          "ZIP I",
-                          "ZIP II",
-                          "ZIP III",
-                          "ZIP IV"
-                      }.issubset(wartosci):
-
-                          print("ZNALEZIONO ZIP I-IV")
-                          znaleziono_zip = True
-                          break
-
-              wb.close()
-
-              if not znaleziono_zip:
-                  raise Exception(
-                      "Nie odnaleziono naglowkow ZIP I-IV"
-                  )
-
-              print("=" * 60)
-              print("SUKCES!")
-              print("HARMONOGRAM POBRANY I ODCZYTANY")
-              print("=" * 60)
-
-              with open(
-                  os.environ["GITHUB_STEP_SUMMARY"],
-                  "a",
-                  encoding="utf-8"
-              ) as f:
-                  f.write("## MUP Plan - SUKCES\n")
-                  f.write(f"- System: {platform.system()}\n")
-                  f.write("- Polaczenie ze strona: OK\n")
-                  f.write("- Pobieranie Excel: OK\n")
-                  f.write("- Odczyt ZIP I-IV: OK\n")
-
-          except Exception as e:
-
-              print("=" * 60)
-              print("WYSTAPIL BLAD")
-              print("System:", platform.system())
-              print("Etap:", etap)
-              print("Typ bledu:", type(e).__name__)
-              print("Szczegoly:", repr(str(e)))
-              print("=" * 60)
-
-              with open(
-                  os.environ["GITHUB_STEP_SUMMARY"],
-                  "a",
-                  encoding="utf-8"
-              ) as f:
-                  f.write("## MUP Plan - BLAD\n")
-                  f.write(f"- System: {platform.system()}\n")
-                  f.write(f"- Etap: {etap}\n")
-                  f.write(f"- Blad: {type(e).__name__}\n")
-
-              sys.exit(1)
+          def main():
+              if len(sys.argv)==3:
+                  before,after=[Path(f).read_bytes() for f in sys.argv[1:]]
+              else:
+                  import truststore
+                  truststore.inject_into_ssl()
+                  after=current()
+                  before=after if hashlib.sha256(after).hexdigest()==SHA else fetch(BASE)
+                  if hashlib.sha256(before).hexdigest()!=SHA:
+                      raise ValueError('Wersję archiwalną podmieniono. Potrzebna zapisana kopia.')
+              old=parse(before)
+              new=old if before==after else parse(after)
+              if len({x['d'] for x in new})<len({x['d'] for x in old}):
+                  raise ValueError('Ubyło dni w planie. Sprawdź układ.')
+              diff=compare(old,new)
+              if len(diff)>80:raise ValueError('Masowa zmiana. Sprawdź arkusz przed publikacją.')
+              now=datetime.now(ZoneInfo('Europe/Warsaw')).strftime('%d.%m.%Y %H:%M')
+              msg=f'MUP Plan | Sprawdzono {now} | Bloki i komunikaty: {len(new)}'
+              print(msg)
+              if not diff: print('Brak zmian')
+              else:
+                  if os.getenv('GITHUB_ACTIONS'):
+                      for name,a,b in diff:
+                          label=', '.join(k for k in a if a[k]!=b[k]) if a and b else ('Dodano' if b else 'Usunięto z planu')
+                          print('ZIP',name,(a or b)['Data'],(a or b)['Godzina'],label)
+                  else:
+                      for line in report(diff):print(' • '+line)
+              if os.getenv('GITHUB_STEP_SUMMARY'):
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                      print('## '+msg+'\n\nPorównanie z 19.11.2026. '+('Brak zmian.' if not diff else 'Zmiany według specjalizacji w logu kroku Porównanie.'),file=f)
+          if __name__=='__main__':main()
