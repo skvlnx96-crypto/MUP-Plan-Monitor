@@ -1,9 +1,15 @@
-name: MUP Plan - porównanie V3
+name: MUP Plan - synchronizacja V4
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
 permissions: {}
+concurrency:
+  group: mup-plan-sync
+  cancel-in-progress: false
 jobs:
-  compare:
+  sync:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.MUP_AUTO == 'TAK')
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -12,11 +18,17 @@ jobs:
           python-version: '3.12'
       - name: Biblioteki
         run: python -m pip install requests beautifulsoup4 openpyxl==3.1.5 defusedxml truststore tzdata
-      - name: Porównanie
+      - name: Synchronizacja
         shell: python
         env:
           PYTHONUTF8: '1'
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          MUP_MONITOR_TOKEN: ${{ secrets.MUP_MONITOR_TOKEN }}
         run: |
+          import truststore
+          truststore.inject_into_ssl()
+          import requests
           import re, json, sys, os, hashlib
           from pathlib import Path
           from datetime import date, datetime
@@ -28,8 +40,6 @@ jobs:
 
           SITE='https://uczelniaoswiecim.edu.pl'
           PAGE=SITE+'/instytuty/new-instytut-nauk-inzynieryjno-technicznych/harmonogramy/'
-          BASE=SITE+'/wp-content/uploads/2022/10/Harmonogram-na-studia-niestacjonarne-aktualizacja-19.11.2026-3.xlsx'
-          SHA='30a7620e28f6517cfbf026000bbf931aaa7c85f5f0c33ed6257ab7464195fc29'
           PROFILES=['I','II IJ','II IP','III IJ','III LiT','IV IJ','IV IP','mgr']
           COLUMNS=[0,0,0,1,1,2,3,3,4,5,5,6,7,7,7]
           MONTHS='stycznia lutego marca kwietnia maja czerwca lipca sierpnia września października listopada grudnia'.split()
@@ -76,7 +86,7 @@ jobs:
                               if color and not (color.type=='theme' and color.value==1) and color.value not in (1,'FFFF0000','FF000000','00FF0000','00000000'):
                                   raise ValueError('Sprawdź kolor czcionki '+i.coordinate)
                               mode='Online' if color and str(color.value).endswith('FF0000') else 'Na uczelni'
-                          out.append(dict(d=d,t=t,e=e,p=profiles,s=raw,m=mode,c=i.coordinate))
+                          out.append(dict(d=d,z=clean(w.cell(3,start).value),t=t,e=e,p=profiles,s=raw,m=mode,c=i.coordinate))
               if len(days)<33 or len({x['d'] for x in out})<30 or len(out)<250:
                   raise ValueError('Niepełny odczyt. Wstrzymano porównanie.')
               return out
@@ -114,18 +124,6 @@ jobs:
                   results.extend((name,None,b) for b in right)
               return results
 
-          def report(changes):
-              from html import escape
-              lines=[]
-              for name,a,b in changes:
-                  x=a or b
-                  if a and b:
-                      label=' · '.join(f"{k}: {a[k] or '—'} → {b[k] or '—'}" for k in a if a[k]!=b[k])
-                  else:
-                      label=('Dodano' if b else 'Usunięto z planu')+' · '+' · '.join(v for k,v in x.items() if v and k not in ('Data','Godzina','Przedmiot i rodzaj'))
-                  lines.append('ZIP '+name+' | '+x['Data']+' '+x['Godzina']+' | '+x['Przedmiot i rodzaj']+' | '+label)
-              return sorted(lines)
-
           def fetch(url):
               import requests
               for _ in range(5):
@@ -150,36 +148,69 @@ jobs:
                       url=parse_qs(urlsplit(url).query).get('src',[''])[0]
                   if urlsplit(url).path.lower().endswith('.xlsx'):links.add(url)
               if len(links)!=1:raise ValueError('Nie można jednoznacznie ustalić pliku')
-              return fetch(links.pop())
+              url=links.pop()
+              return url,fetch(url)
+
+          def rpc(payload):
+              url=os.environ['SUPABASE_URL'].strip().rstrip('/')
+              key=os.environ['SUPABASE_PUBLISHABLE_KEY'].strip()
+              token=os.environ['MUP_MONITOR_TOKEN'].strip()
+              if not re.fullmatch(r'https://[a-z0-9]+\.supabase\.co',url): raise ValueError('SUPABASE_URL')
+              if not key.startswith('sb_publishable_'):raise ValueError('SUPABASE_PUBLISHABLE_KEY')
+              if not re.fullmatch('[a-f0-9]{64}',token):raise ValueError('MUP_MONITOR_TOKEN')
+              res=requests.post(url+'/rest/v1/rpc/mup_monitor',headers={'apikey':key,'x-mup-token':token},
+                                json={'payload':payload},allow_redirects=False,timeout=35)
+              if res.status_code!=200:
+                  print('Supabase HTTP',res.status_code)
+                  raise RuntimeError('RPC')
+              return res.json()
 
           def main():
-              if len(sys.argv)==3:
-                  before,after=[Path(f).read_bytes() for f in sys.argv[1:]]
-              else:
-                  import truststore
-                  truststore.inject_into_ssl()
-                  after=current()
-                  before=after if hashlib.sha256(after).hexdigest()==SHA else fetch(BASE)
-                  if hashlib.sha256(before).hexdigest()!=SHA:
-                      raise ValueError('Wersję archiwalną podmieniono. Potrzebna zapisana kopia.')
-              old=parse(before)
-              new=old if before==after else parse(after)
-              if len({x['d'] for x in new})<len({x['d'] for x in old}):
-                  raise ValueError('Ubyło dni w planie. Sprawdź układ.')
-              diff=compare(old,new)
-              if len(diff)>80:raise ValueError('Masowa zmiana. Sprawdź arkusz przed publikacją.')
-              now=datetime.now(ZoneInfo('Europe/Warsaw')).strftime('%d.%m.%Y %H:%M')
-              msg=f'MUP Plan | Sprawdzono {now} | Bloki i komunikaty: {len(new)}'
-              print(msg)
-              if not diff: print('Brak zmian')
-              else:
-                  if os.getenv('GITHUB_ACTIONS'):
-                      for name,a,b in diff:
-                          label=', '.join(k for k in a if a[k]!=b[k]) if a and b else ('Dodano' if b else 'Usunięto z planu')
-                          print('ZIP',name,(a or b)['Data'],(a or b)['Godzina'],label)
-                  else:
-                      for line in report(diff):print(' • '+line)
-              if os.getenv('GITHUB_STEP_SUMMARY'):
-                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
-                      print('## '+msg+'\n\nPorównanie z 19.11.2026. '+('Brak zmian.' if not diff else 'Zmiany według specjalizacji w logu kroku Porównanie.'),file=f)
+              stage='Odczyt Supabase'
+              state=None
+              try:
+                  state=rpc({'action':'read'})
+                  if state['paused']:
+                      print('Monitor wstrzymany w bazie');return
+                  version=state['version']
+                  stage='Pobranie pliku MUP'
+                  url,blob=current()
+                  digest=hashlib.sha256(blob).hexdigest()
+                  stage='Odczyt arkusza'
+                  old=state['entries']
+                  if version and (not old or state['semester']!='zima 2026.2027'):
+                      raise ValueError('Semestr lub brak wpisów')
+                  new=old if version and digest==state['sha256'] else parse(blob)
+                  stage='Porównanie'
+                  if old and len({x['d'] for x in new})<len({x['d'] for x in old}):
+                      raise ValueError('Ubyło dni w planie')
+                  delta=compare(old,new) if old and new is not old else []
+                  if len(delta)>80: raise ValueError('Masowa zmiana')
+                  changes=[{'profile':p,'before':a,'after':b} for p,a,b in delta]
+                  stage='Zapis Supabase'
+                  status=rpc(dict(action='sync',version=version,semester='zima 2026.2027',url=url,
+                                  sha256=digest,entries=new,changes=changes))
+                  if status=='paused':
+                      print('Monitor wstrzymany w bazie');return
+                  expected='initial' if not version else ('changed' if changes else 'unchanged')
+                  if status!=expected: raise RuntimeError('Nieoczekiwany wynik')
+                  if status!='unchanged':
+                      stage='Kontrola po zapisie'
+                      saved=rpc({'action':'read'})
+                      if not saved['version'] or saved['entries']!=new or saved['sha256']!=digest:
+                          raise RuntimeError('Niezgodny odczyt')
+                  label={'initial':'Pierwszy import OK','changed':'Zapisano zmiany','unchanged':'Brak zmian'}[status]
+                  now=datetime.now(ZoneInfo('Europe/Warsaw')).strftime('%d.%m.%Y %H:%M')
+                  msg=f'{label} | Wpisy: {len(new)} | Zmiany według profili: {len(changes)} | {now}'
+                  print(msg)
+                  if os.getenv('GITHUB_STEP_SUMMARY'):
+                      with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: print('## '+msg,file=f)
+              except Exception as exc:
+                  print('Błąd:',stage,type(exc).__name__)
+                  if isinstance(exc,ValueError) and str(exc) in ('SUPABASE_URL','SUPABASE_PUBLISHABLE_KEY','MUP_MONITOR_TOKEN'):
+                      print('Sprawdź format:',str(exc))
+                  if isinstance(state,dict) and 'version' in state:
+                      try: rpc({'action':'error','version':state['version'],'code':stage})
+                      except Exception: pass
+                  raise SystemExit(1)
           if __name__=='__main__':main()
